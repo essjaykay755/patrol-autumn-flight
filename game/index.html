@@ -237,8 +237,8 @@ const AIRFIELD_H = 0.326;
 const AIRFIELD_Y = AIRFIELD_H * HEIGHT_SCALE;
 const RUNWAY_HALF_LEN = 96.0;
 const RUNWAY_HALF_WID = 11.5;
-const CLOUD_BASE_Y = 55.0;
-const CLOUD_TOP_Y = 66.0;
+const CLOUD_BASE_Y = 50.0;
+const CLOUD_TOP_Y = 60.0;
 const SUN_DIR = normalize3([-0.50, 0.165, -0.850]);
 
 function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -792,19 +792,46 @@ async function generateWorldMaps(onProgress) {
 }
 
 function sampleTerrainHeight(heightField, wx, wz) {
-  const u = wrapCoord(wx) / WORLD_SIZE * TEX_SIZE;
-  const v = wrapCoord(wz) / WORLD_SIZE * TEX_SIZE;
-  const x0 = Math.floor(u) & (TEX_SIZE - 1);
-  const z0 = Math.floor(v) & (TEX_SIZE - 1);
+  // Align exactly with WebGL LINEAR texel centers ((idx + 0.5) / TEX_SIZE) so CPU & GPU terrain match identically
+  const u = (wrapCoord(wx) / WORLD_SIZE) * TEX_SIZE - 0.5;
+  const v = (wrapCoord(wz) / WORLD_SIZE) * TEX_SIZE - 0.5;
+  const iu = Math.floor(u), iv = Math.floor(v);
+  const x0 = ((iu % TEX_SIZE) + TEX_SIZE) % TEX_SIZE;
+  const z0 = ((iv % TEX_SIZE) + TEX_SIZE) % TEX_SIZE;
   const x1 = (x0 + 1) & (TEX_SIZE - 1);
   const z1 = (z0 + 1) & (TEX_SIZE - 1);
-  const fx = u - Math.floor(u), fz = v - Math.floor(v);
+  const fx = u - iu, fz = v - iv;
   const h00 = heightField[z0 * TEX_SIZE + x0];
   const h10 = heightField[z0 * TEX_SIZE + x1];
   const h01 = heightField[z1 * TEX_SIZE + x0];
   const h11 = heightField[z1 * TEX_SIZE + x1];
   const h = lerp(lerp(h00, h10, fx), lerp(h01, h11, fx), fz);
   return h * HEIGHT_SCALE;
+}
+
+function sampleObstacleHeight(heightField, wx, wz, targets = null) {
+  let y = Math.max(sampleTerrainHeight(heightField, wx, wz), WATER_Y);
+  // Airfield 36 apron structures (Control Tower, Hangars, Radar Dome, Fuel Tanks)
+  const dx = wrapDelta(wx, AIRFIELD_X);
+  const dz = wrapDelta(wz, AIRFIELD_Z);
+  if (dx > 22 && dx < 66 && Math.abs(dz) < 88) {
+    // Control tower clearance envelope
+    if (Math.abs(dx - 44) < 10 && Math.abs(dz + 10) < 10) y = Math.max(y, AIRFIELD_Y + 22.0);
+    // Radar mast clearance
+    if (Math.abs(dx - 48) < 7 && Math.abs(dz + 72) < 7) y = Math.max(y, AIRFIELD_Y + 21.0);
+    // Military hangars & fuel tanks clearance
+    if (dx > 26 && dx < 62 && Math.abs(dz) < 80) y = Math.max(y, AIRFIELD_Y + 13.0);
+  }
+  if (targets) {
+    for (let i = 0; i < targets.length; i++) {
+      const tg = targets[i];
+      if (!tg.alive) continue;
+      if (Math.abs(wrapDelta(wx, tg.x)) < 11 && Math.abs(wrapDelta(wz, tg.z)) < 14) {
+        y = Math.max(y, tg.y + 13.0);
+      }
+    }
+  }
+  return y;
 }
 
 // ============================================================================
@@ -854,103 +881,169 @@ function createMeshBuilder() {
 
 function buildFighterMesh() {
   const b = createMeshBuilder();
-  // Grey & slate splinter camouflage palette + dark radome, gold canopy, red fin caps, glowing nozzles
+  // Sculptural twin-engine, twin-tail fighter with bold 3D volume, dorsal nacelles, beveled airfoil wings & splinter camo
   const RADOME  = [0.13, 0.14, 0.21];
-  const LT_GREY = [0.68, 0.72, 0.78];
-  const MD_SLAT = [0.43, 0.48, 0.57];
-  const DK_SLAT = [0.27, 0.31, 0.40];
-  const CANOPY  = [0.95, 0.72, 0.26];
-  const CAN_DK  = [0.68, 0.46, 0.16];
-  const RED_CAP = [0.88, 0.24, 0.22];
-  const NOZZLE  = [0.20, 0.19, 0.25];
-  const GLOW    = [1.00, 0.68, 0.25];
+  const LT_GREY = [0.76, 0.80, 0.86];
+  const MD_SLAT = [0.48, 0.54, 0.64];
+  const DK_SLAT = [0.29, 0.34, 0.44];
+  const CAN_HI  = [1.00, 0.84, 0.40];
+  const CAN_MID = [0.90, 0.62, 0.20];
+  const CAN_DK  = [0.58, 0.36, 0.14];
+  const RED_CAP = [0.92, 0.24, 0.22];
+  const NOZZLE  = [0.22, 0.21, 0.28];
+  const NOZ_RIM = [0.40, 0.38, 0.46];
+  const GLOW    = [1.00, 0.72, 0.26];
 
-  // Pointed dark radome (nose tip at z = -3.9)
-  const nose = [0, -0.02, -3.95];
-  const rTop = [0, 0.22, -2.55], rMid = [0.30, 0.02, -2.55], rBot = [0, -0.20, -2.55];
-  b.pushTriMirror(nose, rMid, rTop, RADOME);
+  // 1. Pointed dark radome + pitot nosecone (z = -4.25 .. -2.55)
+  const nose = [0, -0.02, -4.20];
+  const rTop = [0, 0.28, -2.55], rSh = [0.28, 0.16, -2.55], rMid = [0.38, -0.02, -2.55], rBot = [0, -0.24, -2.55];
+  b.pushTriMirror(nose, rSh, rTop, RADOME);
+  b.pushTriMirror(nose, rMid, rSh, RADOME);
   b.pushTriMirror(nose, rBot, rMid, RADOME);
 
-  // Forward fuselage chine (splinter grey/slate)
-  const fTop = [0, 0.32, -1.05], fChine = [0.58, 0.04, -0.85], fBot = [0, -0.26, -0.95];
-  b.pushQuadMirror(rTop, rMid, fChine, fTop, LT_GREY);
+  // 2. Chined forward fuselage + cockpit sill + LERX shoulder strakes
+  const fTop = [0, 0.38, -0.95], fSh = [0.40, 0.28, -0.95], fChine = [0.72, 0.06, -0.80], fBot = [0, -0.34, -0.85];
+  b.pushQuadMirror(rTop, rSh, fSh, fTop, LT_GREY);
+  b.pushQuadMirror(rSh, rMid, fChine, fSh, MD_SLAT);
   b.pushQuadMirror(rMid, rBot, fBot, fChine, DK_SLAT);
 
-  // Gold-tinted bubble canopy (raised faceted teardrop)
-  const cF = [0, 0.24, -2.25], cM1 = [0, 0.66, -1.55], cM2 = [0, 0.60, -0.75], cA = [0, 0.36, 0.15];
-  const cS1 = [0.26, 0.30, -1.55], cS2 = [0.24, 0.29, -0.75];
-  b.pushTriMirror(cF, cS1, cM1, CANOPY);
-  b.pushQuadMirror(cM1, cS1, cS2, cM2, CANOPY);
-  b.pushTriMirror(cM2, cS2, cA, CAN_DK);
+  // 3. Prominent raised gold-tinted bubble canopy (high gleaming profile visible from Chase & side!)
+  const cF  = [0, 0.30, -2.35];
+  const cT1 = [0, 0.82, -1.55], cT2 = [0, 0.78, -0.68], cT3 = [0, 0.56, 0.10], cA = [0, 0.38, 0.78];
+  const cS1 = [0.29, 0.44, -1.55], cS2 = [0.28, 0.42, -0.68], cS3 = [0.22, 0.34, 0.10];
+  const cB1 = [0.34, 0.28, -1.55], cB2 = [0.34, 0.27, -0.68];
+  // Gleaming upper dome facets
+  b.pushTriMirror(cF, cS1, cT1, CAN_HI);
+  b.pushQuadMirror(cT1, cS1, cS2, cT2, CAN_HI);
+  b.pushQuadMirror(cT2, cS2, cS3, cT3, CAN_MID);
+  b.pushTriMirror(cT3, cS3, cA, CAN_DK);
+  // Lower angled glass walls & dark canopy sill frame
+  b.pushTriMirror(cF, cB1, cS1, CAN_MID);
+  b.pushQuadMirror(cS1, cB1, cB2, cS2, CAN_DK);
+  b.pushQuadMirror(cS2, cB2, [0.26, 0.26, 0.10], cS3, RADOME);
+  // Crisp dark canopy arch bow frame
+  b.pushBox(0, 0.62, -1.12, 0.28, 0.04, 0.05, RADOME);
 
-  // Center & aft twin-engine spine (splinter faceted)
-  const aTop = [0, 0.35, 1.55], aOut = [0.86, 0.08, 1.60], aBot = [0, -0.26, 1.65];
-  const tTop = [0, 0.26, 2.95], tOut = [0.80, 0.04, 2.95], tBot = [0, -0.20, 2.95];
-  b.pushQuadMirror(fTop, fChine, aOut, aTop, MD_SLAT);
-  b.pushQuadMirror(fChine, fBot, aBot, aOut, DK_SLAT);
-  b.pushQuadMirror(aTop, aOut, tOut, tTop, LT_GREY);
-  b.pushQuadMirror(aOut, aBot, tBot, tOut, DK_SLAT);
+  // 4. Sculpted twin dorsal engine nacelles with recessed central spine valley!
+  const spF = [0, 0.34, 0.68], spM = [0, 0.24, 1.85], spA = [0, 0.18, 2.92];
+  const nacInF = [0.24, 0.46, 0.35], nacOutF = [0.76, 0.38, 0.35], nacSideF = [0.96, 0.06, 0.35], nacBotF = [0.58, -0.32, 0.35];
+  const nacInM = [0.22, 0.48, 1.75], nacOutM = [0.74, 0.40, 1.75], nacSideM = [0.92, 0.05, 1.75], nacBotM = [0.56, -0.30, 1.75];
+  const nacInA = [0.20, 0.36, 2.94], nacOutA = [0.68, 0.30, 2.94], nacSideA = [0.82, 0.02, 2.94], nacBotA = [0.46, -0.26, 2.94];
+  // Transition from cockpit shoulders to twin engine humps
+  b.pushQuadMirror(fTop, fSh, nacInF, spF, LT_GREY);
+  b.pushQuadMirror(fSh, fChine, nacOutF, nacInF, MD_SLAT);
+  // Sculpted dorsal nacelle tops & outer chamfers (splinter camo!)
+  b.pushQuadMirror(nacInF, nacOutF, nacOutM, nacInM, LT_GREY);
+  b.pushQuadMirror(nacOutF, nacSideF, nacSideM, nacOutM, MD_SLAT);
+  b.pushQuadMirror(nacInM, nacOutM, nacOutA, nacInA, DK_SLAT);
+  b.pushQuadMirror(nacOutM, nacSideM, nacSideA, nacOutA, LT_GREY);
+  // Recessed dark central spine valley between the two engines
+  b.pushQuadMirror(spF, nacInF, nacInM, spM, DK_SLAT);
+  b.pushQuadMirror(spM, nacInM, nacInA, spA, RADOME);
+  // Sculpted lower fuselage belly & engine tunnels
+  b.pushQuadMirror(fChine, fBot, nacBotF, nacSideF, DK_SLAT);
+  b.pushQuadMirror(nacSideF, nacBotF, nacBotM, nacSideM, MD_SLAT);
+  b.pushQuadMirror(nacSideM, nacBotM, nacBotA, nacSideA, DK_SLAT);
+  b.pushQuadMirror(fBot, [0, -0.32, 0.35], nacBotF, fBot, DK_SLAT);
+  b.pushQuadMirror([0, -0.32, 0.35], [0, -0.28, 1.75], nacBotM, nacBotF, DK_SLAT);
+  b.pushQuadMirror([0, -0.28, 1.75], [0, -0.22, 2.94], nacBotA, nacBotM, RADOME);
+  // Rear inter-nozzle beaver tail fairing
+  b.pushTriMirror(spA, nacInA, [0, 0.06, 3.32], MD_SLAT);
+  b.pushTriMirror([0, -0.22, 2.94], [0, 0.06, 3.32], nacBotA, DK_SLAT);
 
-  // Side engine intakes (dark mouth + angular cowling)
-  const inFTop = [0.66, 0.14, -0.75], inFBot = [0.60, -0.22, -0.68], inIn = [0.40, -0.20, -0.82];
-  b.pushTriMirror(inFTop, inIn, inFBot, RADOME);
-  b.pushQuadMirror(inFTop, inFBot, [0.84, -0.18, 0.75], [0.88, 0.12, 0.75], MD_SLAT);
+  // 5. Angular side engine intakes (dark mouth + chamfered intake shoulder box)
+  const inFTop = [0.76, 0.22, -0.82], inFBot = [0.68, -0.26, -0.70], inInTop = [0.44, 0.16, -0.88], inInBot = [0.42, -0.26, -0.82];
+  b.pushQuadMirror(inFTop, inInTop, inInBot, inFBot, RADOME);
+  b.pushQuadMirror(inFTop, inFBot, nacBotF, nacSideF, MD_SLAT);
+  b.pushQuadMirror(inInTop, inFTop, nacOutF, fSh, LT_GREY);
 
-  // Cropped delta wings with angular 3-tone splinter camouflage!
-  const wRootF = [0.58, 0.04, -0.70];
-  const wMidF  = [1.65, 0.01, 0.38];
-  const wTipF  = [2.78, -0.02, 1.15];
-  const wTipA  = [2.78, -0.02, 1.92];
-  const wMidA  = [1.58, 0.00, 1.88];
-  const wRootA = [0.85, 0.06, 1.80];
-  const wRootB = [0.82, -0.12, 1.78];
-  const wMidB  = [1.58, -0.07, 1.10];
-  // Top splinter shards (asymmetric splinter camo left vs right!)
-  // Right wing (+X)
-  b.pushTri(wRootF, wMidF, wMidA, LT_GREY);
-  b.pushTri(wRootF, wMidA, wRootA, DK_SLAT);
-  b.pushQuad(wMidF, wTipF, wTipA, wMidA, MD_SLAT);
-  // Left wing (-X) with different splinter pattern
+  // 6. True 3D Beveled Cropped Delta Wings (airfoil crown ridge + angled splinter camo + underwing pylons!)
+  const wRootF = [0.74, 0.08, -0.68];
+  const wMidF  = [1.74, 0.04, 0.36];
+  const wTipF  = [2.92, -0.02, 1.18];
+  const wTipC  = [2.92, 0.03, 1.48];  // raised airfoil crown at tip
+  const wMidC  = [1.72, 0.13, 1.12];  // raised airfoil crown mid-wing (catches sunlight!)
+  const wRootC = [0.92, 0.18, 0.72];  // thick wing root fairing
+  const wTipA  = [2.92, -0.03, 1.98];
+  const wMidA  = [1.68, -0.02, 1.92];
+  const wRootA = [0.90, 0.04, 1.84];
+  const wRootB = [0.88, -0.14, 0.92];
+  const wMidB  = [1.68, -0.09, 1.24];
+
+  // Right wing (+X) upper beveled splinter shards
+  b.pushTri(wRootF, wMidF, wMidC, LT_GREY);
+  b.pushTri(wRootF, wMidC, wRootC, MD_SLAT);
+  b.pushQuad(wMidF, wTipF, wTipC, wMidC, DK_SLAT);
+  b.pushQuad(wRootC, wMidC, wMidA, wRootA, LT_GREY);
+  b.pushQuad(wMidC, wTipC, wTipA, wMidA, MD_SLAT);
+
+  // Left wing (-X) asymmetric splinter camo
   const m = (p) => [-p[0], p[1], p[2]];
-  b.pushTri(m(wRootF), m(wMidA), m(wMidF), MD_SLAT);
-  b.pushTri(m(wRootF), m(wRootA), m(wMidA), LT_GREY);
-  b.pushQuad(m(wMidF), m(wMidA), m(wTipA), m(wTipF), DK_SLAT);
-  // Underside wings
-  b.pushTriMirror(wRootF, wRootB, wMidB, DK_SLAT);
-  b.pushQuadMirror(wRootB, wTipA, wTipF, wMidB, MD_SLAT);
-  // Wingtip rails
-  b.pushBox(2.82, -0.02, 1.54, 0.05, 0.06, 0.48, RADOME);
-  b.pushBox(-2.82, -0.02, 1.54, 0.05, 0.06, 0.48, RADOME);
+  b.pushTri(m(wRootF), m(wMidC), m(wMidF), MD_SLAT);
+  b.pushTri(m(wRootF), m(wRootC), m(wMidC), LT_GREY);
+  b.pushQuad(m(wMidF), m(wMidC), m(wTipC), m(wTipF), LT_GREY);
+  b.pushQuad(m(wRootC), m(wRootA), m(wMidA), m(wMidC), DK_SLAT);
+  b.pushQuad(m(wMidC), m(wMidA), m(wTipA), m(wTipC), MD_SLAT);
 
-  // Twin horizontal stabilators
-  const stRF = [0.80, 0.02, 2.08], stTF = [1.82, -0.02, 2.75], stTA = [1.82, -0.02, 3.22], stRA = [0.80, 0.02, 3.05];
-  b.pushQuadMirror(stRF, stTF, stTA, stRA, MD_SLAT);
+  // Wing undersides & blunt trailing edge thickness
+  b.pushTriMirror(wRootF, wRootB, wMidB, DK_SLAT);
+  b.pushQuadMirror(wRootB, wRootA, wMidA, wMidB, DK_SLAT);
+  b.pushQuadMirror(wMidB, wMidA, wTipA, wTipF, MD_SLAT);
+  b.pushQuadMirror(wRootA, wMidA, wMidB, wRootB, RADOME);
+  // Wingtip launch rails & underwing missile pylons
+  b.pushBox(2.96, -0.01, 1.56, 0.06, 0.08, 0.56, RADOME, MD_SLAT);
+  b.pushBox(-2.96, -0.01, 1.56, 0.06, 0.08, 0.56, RADOME, MD_SLAT);
+  for (const px of [-2.18, -1.55, 1.55, 2.18]) {
+    b.pushBox(px, -0.10, 0.96, 0.05, 0.11, 0.44, DK_SLAT);
+  }
+
+  // 7. True 3D Beveled Horizontal Stabilators
+  const stRF = [0.78, 0.05, 2.06], stTF = [1.94, -0.02, 2.74], stTA = [1.94, -0.03, 3.24], stRA = [0.78, 0.02, 3.04];
+  const stC  = [1.34, 0.08, 2.72], stB = [1.34, -0.06, 2.74];
+  b.pushTriMirror(stRF, stTF, stC, LT_GREY);
+  b.pushTriMirror(stRF, stC, stRA, MD_SLAT);
+  b.pushQuadMirror(stC, stTF, stTA, stRA, MD_SLAT);
   b.pushQuadMirror(stRF, stRA, stTA, stTF, DK_SLAT);
 
-  // Twin outward-canted vertical tail fins with RED TIP CAPS!
-  const finBF = [0.64, 0.14, 1.48], finBA = [0.68, 0.12, 2.86];
-  const finMF = [1.06, 1.12, 2.26], finMA = [1.08, 1.12, 2.94];
-  const finTF = [1.18, 1.44, 2.52], finTA = [1.18, 1.44, 3.02];
-  // Outer and inner faces of fin body
-  b.pushQuadMirror(finBF, finMF, finMA, finBA, LT_GREY);
-  b.pushQuadMirror(finBF, finBA, finMA, finMF, MD_SLAT);
-  // Bright red fin tip caps (both sides!)
-  b.pushQuadMirror(finMF, finTF, finTA, finMA, RED_CAP);
-  b.pushQuadMirror(finMF, finMA, finTA, finTF, RED_CAP);
+  // 8. True 3D Thick Wedged Twin Outward-Canted Vertical Tail Fins with Bright Red Tip Caps!
+  const finThk = 0.065;
+  const buildFin = (side) => {
+    const s = side;
+    const bfO = [s*(0.66+finThk), 0.24, 1.46], bfI = [s*(0.66-finThk), 0.24, 1.46];
+    const baO = [s*(0.68+finThk*0.6), 0.20, 2.90], baI = [s*(0.68-finThk*0.6), 0.20, 2.90];
+    const mfO = [s*(1.12+finThk*0.6), 1.18, 2.24], mfI = [s*(1.12-finThk*0.6), 1.18, 2.24];
+    const maO = [s*(1.12+finThk*0.4), 1.18, 2.96], maI = [s*(1.12-finThk*0.4), 1.18, 2.96];
+    const tfO = [s*(1.26+finThk*0.4), 1.54, 2.52], tfI = [s*(1.26-finThk*0.4), 1.54, 2.52];
+    const taO = [s*(1.26+finThk*0.3), 1.54, 3.04], taI = [s*(1.26-finThk*0.3), 1.54, 3.04];
+    const q = (a, c, d, e, col) => s > 0 ? b.pushQuad(a, c, d, e, col) : b.pushQuad(a, e, d, c, col);
+    // Main fin faces (outer light grey, inner mid slate, dark leading/trailing bevels!)
+    q(bfO, baO, maO, mfO, LT_GREY);
+    q(bfI, mfI, maI, baI, MD_SLAT);
+    q(bfI, bfO, mfO, mfI, DK_SLAT); // beveled leading edge
+    q(baO, baI, maI, maO, RADOME);  // trailing rudder edge
+    // Red tip cap (solid 3D prism!)
+    q(mfO, maO, taO, tfO, RED_CAP);
+    q(mfI, tfI, taI, maI, RED_CAP);
+    q(mfI, mfO, tfO, tfI, RED_CAP);
+    q(tfI, tfO, taO, taI, RED_CAP);
+    q(maO, maI, taI, taO, RED_CAP);
+  };
+  buildFin(1);
+  buildFin(-1);
 
-  // Twin exhaust nozzles with glowing inner cores
-  for (const sx of [-0.44, 0.44]) {
-    const segs = 8, rOut = 0.30, rIn = 0.21, z0 = 2.88, z1 = 3.36;
+  // 9. Detailed Twin Sculpted Exhaust Nozzles with Metallic Petals & Glowing Inner Cores
+  for (const sx of [-0.46, 0.46]) {
+    const segs = 10, rOut = 0.34, rIn = 0.23, z0 = 2.86, z1 = 3.44;
     for (let i = 0; i < segs; i++) {
       const a0 = (i / segs) * Math.PI * 2;
       const a1 = ((i + 1) / segs) * Math.PI * 2;
-      const p0 = [sx + Math.cos(a0)*rOut, Math.sin(a0)*rOut, z0];
-      const p1 = [sx + Math.cos(a1)*rOut, Math.sin(a1)*rOut, z0];
-      const q0 = [sx + Math.cos(a0)*rIn,  Math.sin(a0)*rIn,  z1];
-      const q1 = [sx + Math.cos(a1)*rIn,  Math.sin(a1)*rIn,  z1];
-      b.pushQuad(p0, q0, q1, p1, NOZZLE);
-      // Glowing inner disc
-      b.pushTri([sx, 0, z1 - 0.06], q1, q0, GLOW);
+      const p0 = [sx + Math.cos(a0)*rOut, 0.04 + Math.sin(a0)*rOut, z0];
+      const p1 = [sx + Math.cos(a1)*rOut, 0.04 + Math.sin(a1)*rOut, z0];
+      const q0 = [sx + Math.cos(a0)*rIn,  0.04 + Math.sin(a0)*rIn,  z1];
+      const q1 = [sx + Math.cos(a1)*rIn,  0.04 + Math.sin(a1)*rIn,  z1];
+      b.pushQuad(p0, q0, q1, p1, i % 2 === 0 ? NOZZLE : NOZ_RIM);
+      // Glowing recessed burner disc
+      b.pushTri([sx, 0.04, z1 - 0.08], q1, q0, GLOW);
     }
   }
   return b.finish();
@@ -1109,14 +1202,15 @@ uniform vec3 uJetRight;
 uniform float uJetWaterSkim;
 uniform float uNear;
 uniform float uFar;
+uniform float uMinCloudT;
 uniform int uTopDown;
 
 const float WORLD_SIZE = 2048.0;
 const float HEIGHT_SCALE = 112.0;
 const float WATER_LEVEL = 0.28;
 const float WATER_Y = WATER_LEVEL * HEIGHT_SCALE;
-const float CLOUD_BASE = 55.0;
-const float CLOUD_TOP = 66.0;
+const float CLOUD_BASE = 50.0;
+const float CLOUD_TOP = 60.0;
 
 // 4x4 Bayer ordered dithering matrix (returns [0..1])
 float bayer4(vec2 p) {
@@ -1132,15 +1226,28 @@ float bayer4(vec2 p) {
   return (M[idx] + 0.5) / 16.0;
 }
 
+// Refined subtle Bayer transition: solid crisp pixel bands with narrow ordered-dither seams (never loud halftone!)
 vec3 ditherMix(vec3 a, vec3 b, float t, float d) {
-  return (t > d) ? b : a;
+  float narrow = clamp((t - 0.30) / 0.40, 0.0, 1.0);
+  return (narrow > d) ? b : a;
 }
 
-// Quantize scalar to stepped tone with Bayer ordered dither
+// Multi-stop discrete palette ramp with narrow Bayer seam between adjacent harmonious tones
+vec3 steppedBlend(vec3 a, vec3 b, float t, float steps, float d) {
+  float s = clamp(t, 0.0, 1.0) * steps;
+  float lo = floor(s);
+  float fr = fract(s);
+  float narrow = clamp((fr - 0.34) / 0.32, 0.0, 1.0);
+  float idx = min(steps, lo + step(d, narrow));
+  return mix(a, b, idx / steps);
+}
+
+// Quantize scalar to stepped tone with subtle narrow Bayer seam
 float ditherStep(float v, float steps, float d) {
   float s = clamp(v, 0.0, 0.999) * steps;
   float lo = floor(s);
-  return (lo + step(d, fract(s))) / steps;
+  float narrow = clamp((fract(s) - 0.34) / 0.32, 0.0, 1.0);
+  return (lo + step(d, narrow)) / steps;
 }
 
 vec4 sampleTerrain(vec2 xz) {
@@ -1178,59 +1285,59 @@ vec3 computeSky(vec3 rd, float d) {
   float elev = clamp(rd.y, 0.0, 1.0);
   float sunDot = dot(rd, uSunDir);
   float sunAlign = clamp(sunDot * 0.5 + 0.5, 0.0, 1.0);
-  float sunFactor = pow(sunAlign, 2.6);
+  float sunFactor = pow(sunAlign, 2.4);
 
-  // Twilight zenith -> dusky plum -> peach/gold toward sun, lilac away from sun
-  vec3 zenith = vec3(0.09, 0.08, 0.21);
-  vec3 midDark = vec3(0.24, 0.16, 0.35);
-  vec3 midWarm = vec3(0.56, 0.28, 0.42);
-  vec3 horzLilac = vec3(0.58, 0.47, 0.67);
-  vec3 horzPeach = vec3(0.92, 0.54, 0.37);
-  vec3 horzGold  = vec3(0.99, 0.79, 0.45);
+  // Clean multi-stop sunset palette ramps (gold/peach toward sun, dusky lilac away from sun)
+  vec3 zenith    = vec3(0.11, 0.10, 0.24);
+  vec3 midDark   = vec3(0.27, 0.18, 0.39);
+  vec3 midRose   = vec3(0.54, 0.30, 0.44);
+  vec3 horzLilac = vec3(0.58, 0.48, 0.68);
+  vec3 horzCoral = vec3(0.86, 0.50, 0.42);
+  vec3 horzGold  = vec3(0.98, 0.77, 0.47);
 
-  vec3 lowCol = ditherMix(horzLilac, horzPeach, smoothstep(0.22, 0.68, sunAlign), d);
-  lowCol = ditherMix(lowCol, horzGold, smoothstep(0.68, 0.94, sunAlign), d);
-  vec3 midCol = ditherMix(midDark, midWarm, smoothstep(0.32, 0.84, sunAlign), d);
+  vec3 lowCol = steppedBlend(horzLilac, horzCoral, smoothstep(0.20, 0.65, sunAlign), 3.0, d);
+  lowCol = steppedBlend(lowCol, horzGold, smoothstep(0.65, 0.95, sunAlign), 3.0, d);
+  vec3 midCol = steppedBlend(midDark, midRose, smoothstep(0.28, 0.85, sunAlign), 3.0, d);
 
   vec3 sky;
-  if (elev < 0.26) {
-    sky = ditherMix(lowCol, midCol, smoothstep(0.0, 0.26, elev), d);
+  if (elev < 0.28) {
+    sky = steppedBlend(lowCol, midCol, smoothstep(0.0, 0.28, elev), 4.0, d);
   } else {
-    sky = ditherMix(midCol, zenith, smoothstep(0.26, 0.78, elev), d);
+    sky = steppedBlend(midCol, zenith, smoothstep(0.28, 0.76, elev), 4.0, d);
   }
 
-  // Thin high cirrus streaks across upper twilight sky
-  if (rd.y > 0.05) {
+  // Thin high cirrus streaks across upper twilight sky (crisp wisps, no loud stipple)
+  if (rd.y > 0.06) {
     vec2 sp = rd.xz / (rd.y + 0.12);
     float streak1 = sin(sp.x * 1.9 + sp.y * 0.7 + uTime * 0.05) * sin(sp.y * 5.2 - sp.x * 1.1);
     float streak2 = sin(sp.x * 3.8 - sp.y * 2.1 + 1.4) * cos(sp.y * 7.5 + sp.x * 0.8);
-    float cirrus = smoothstep(0.42, 0.76, streak1 * 0.6 + streak2 * 0.4) * smoothstep(0.05, 0.18, rd.y) * smoothstep(0.62, 0.22, rd.y);
-    vec3 cirrusCol = ditherMix(vec3(0.78, 0.56, 0.68), vec3(0.99, 0.75, 0.54), sunFactor, d);
-    sky = ditherMix(sky, cirrusCol, cirrus * 0.72, d);
+    float cirrus = smoothstep(0.46, 0.76, streak1 * 0.6 + streak2 * 0.4) * smoothstep(0.06, 0.18, rd.y) * smoothstep(0.58, 0.22, rd.y);
+    vec3 cirrusCol = steppedBlend(vec3(0.76, 0.56, 0.68), vec3(0.98, 0.76, 0.54), sunFactor, 3.0, d);
+    sky = steppedBlend(sky, cirrusCol, cirrus * 0.78, 2.0, d);
   }
 
-  // Large warm sun disc & dithered golden corona
+  // Large warm sun disc with clean stepped golden halo
   float sunAng = acos(clamp(sunDot, -1.0, 1.0));
-  if (sunAng < 0.18) {
-    float halo = smoothstep(0.18, 0.048, sunAng);
-    sky = ditherMix(sky, vec3(0.99, 0.76, 0.42), halo * 0.85, d);
+  if (sunAng < 0.145) {
+    float halo = smoothstep(0.145, 0.052, sunAng);
+    sky = steppedBlend(sky, vec3(0.98, 0.74, 0.44), halo * 0.82, 3.0, d);
   }
-  if (sunAng < 0.058) {
+  if (sunAng < 0.056) {
     sky = vec3(1.0, 0.88, 0.58);
   }
-  if (sunAng < 0.045) {
-    sky = vec3(1.0, 0.96, 0.82);
+  if (sunAng < 0.044) {
+    sky = vec3(1.0, 0.96, 0.84);
   }
   return sky;
 }
 
 vec3 computeHazeColor(vec3 rd, float d) {
   float sunAlign = clamp(dot(normalize(vec3(rd.x, 0.0, rd.z) + vec3(1e-5)), normalize(vec3(uSunDir.x, 0.0, uSunDir.z))) * 0.5 + 0.5, 0.0, 1.0);
-  vec3 lilacHaze = vec3(0.55, 0.45, 0.66);
-  vec3 peachHaze = vec3(0.88, 0.55, 0.42);
-  vec3 goldHaze  = vec3(0.98, 0.78, 0.47);
-  vec3 h = ditherMix(lilacHaze, peachHaze, smoothstep(0.25, 0.70, sunAlign), d);
-  return ditherMix(h, goldHaze, smoothstep(0.70, 0.95, sunAlign), d);
+  vec3 lilacHaze = vec3(0.56, 0.47, 0.67);
+  vec3 peachHaze = vec3(0.86, 0.54, 0.44);
+  vec3 goldHaze  = vec3(0.98, 0.77, 0.48);
+  vec3 h = steppedBlend(lilacHaze, peachHaze, smoothstep(0.24, 0.70, sunAlign), 3.0, d);
+  return steppedBlend(h, goldHaze, smoothstep(0.70, 0.96, sunAlign), 3.0, d);
 }
 
 // Illuminated military airfield surface overlay (tarmac, markings, lights, approach strobes)
@@ -1300,55 +1407,52 @@ void main() {
   vec3 skyCol = computeSky(rd, d);
   vec3 hazeCol = computeHazeColor(rd, d);
 
-  // 1. Check puffy cumulus cloud layer intersection [CLOUD_BASE, CLOUD_TOP]
+  // 1. Check puffy cumulus cloud layer intersection [CLOUD_BASE, CLOUD_TOP] (never slicing between camera & jet!)
   bool hitCloud = false;
   float tCloud = 1e9;
   vec3 cloudColor = vec3(0.0);
-  if (abs(rd.y) > 0.025) {
+  float rayElevFade = smoothstep(0.038, 0.105, abs(rd.y));
+  if (rayElevFade > 0.01) {
     float t0 = (CLOUD_BASE - uCamPos.y) / rd.y;
     float t1 = (CLOUD_TOP  - uCamPos.y) / rd.y;
-    float tEnter = max(0.5, min(t0, t1));
-    float tExit  = min(760.0, max(t0, t1));
-    if (tExit > tEnter) {
-      // Multi-slice volumetric step through puffy cumulus deck
+    float tEnter = max(uMinCloudT, min(t0, t1));
+    float tExit  = min(540.0, max(t0, t1));
+    if (tExit > tEnter + 1.0) {
       const int CSTEPS = 12;
       float dt = (tExit - tEnter) / float(CSTEPS);
       for (int i = 0; i < CSTEPS; i++) {
-        float tc = tEnter + (float(i) + 0.25 + d * 0.5) * dt;
+        float tc = tEnter + (float(i) + 0.35 + (d - 0.5) * 0.25) * dt;
         vec3 cp = uCamPos + rd * tc;
         float fracY = clamp((cp.y - CLOUD_BASE) / (CLOUD_TOP - CLOUD_BASE), 0.0, 1.0);
         vec4 cs = texture(uCloudTex, cloudUv(cp.xz));
-        // Rounded puffy cumulus dome profile (flat bottom, billowing domes on top)
-        float distFade = smoothstep(760.0, 340.0, tc);
-        float profile = smoothstep(0.0, 0.18, fracY) * smoothstep(1.0, 0.20, fracY);
-        float dens = cs.r * profile * distFade - (1.0 - cs.r) * 0.22;
-        if (dens > 0.20) {
+        float nearFade = smoothstep(uMinCloudT, uMinCloudT + 20.0, tc);
+        float distFade = smoothstep(540.0, 260.0, tc) * rayElevFade * nearFade;
+        float profile = smoothstep(0.0, 0.22, fracY) * smoothstep(1.0, 0.22, fracY);
+        float dens = cs.r * profile * distFade - (1.0 - cs.r) * 0.24;
+        if (dens > 0.22) {
           hitCloud = true;
           tCloud = tc;
-          // Stepped peach/cream tops -> warm rose mid -> dusky violet undersides
-          float lit = clamp(fracY * 0.68 + cs.g * 0.52 - jetShadowMask(cp) * 0.55, 0.0, 1.0);
-          vec3 cDark  = vec3(0.30, 0.22, 0.42);
-          vec3 cMid   = vec3(0.70, 0.43, 0.53);
-          vec3 cPeach = vec3(0.98, 0.69, 0.49);
-          vec3 cCream = vec3(1.00, 0.91, 0.74);
+          float lit = clamp(fracY * 0.66 + cs.g * 0.52 - jetShadowMask(cp) * 0.55, 0.0, 1.0);
+          vec3 cDark  = vec3(0.32, 0.24, 0.44);
+          vec3 cMid   = vec3(0.72, 0.46, 0.55);
+          vec3 cPeach = vec3(0.97, 0.70, 0.52);
+          vec3 cCream = vec3(1.00, 0.91, 0.76);
           if (lit < 0.34)      cloudColor = ditherMix(cDark, cMid, lit / 0.34, d);
           else if (lit < 0.68) cloudColor = ditherMix(cMid, cPeach, (lit - 0.34) / 0.34, d);
           else                 cloudColor = ditherMix(cPeach, cCream, (lit - 0.68) / 0.32, d);
-          // Horizon haze blend for distant clouds
-          float cFog = smoothstep(280.0, 760.0, tc);
-          cloudColor = ditherMix(cloudColor, hazeCol, cFog * 0.78, d);
+          float cFog = smoothstep(240.0, 540.0, tc);
+          cloudColor = steppedBlend(cloudColor, hazeCol, cFog * 0.75, 4.0, d);
           break;
         }
       }
     }
   }
 
-  // 2. Ray-march heightfield terrain & water plane
-  float maxT = (uTopDown == 1) ? 700.0 : 1280.0;
-  float t = 1.0;
-  // Fast skip to max terrain ceiling when looking down from above
+  // 2. Ray-march heightfield terrain & water plane (tight steps -> zero ridge overshoot or ground clipping!)
+  float maxT = (uTopDown == 1) ? 740.0 : 1280.0;
+  float t = uNear;
   if (uCamPos.y > HEIGHT_SCALE + 2.0 && rd.y < -0.001) {
-    t = max(1.0, (HEIGHT_SCALE + 2.0 - uCamPos.y) / rd.y);
+    t = max(uNear, (HEIGHT_SCALE + 2.0 - uCamPos.y) / rd.y);
   }
   bool hitGround = false;
   bool hitWater = false;
@@ -1356,16 +1460,15 @@ void main() {
   float prevT = t;
 
   if (!(uCamPos.y > HEIGHT_SCALE + 2.0 && rd.y >= 0.0)) {
-    for (int i = 0; i < 116; i++) {
+    for (int i = 0; i < 156; i++) {
       if (t > maxT) break;
       vec3 p = uCamPos + rd * t;
       if (p.y > HEIGHT_SCALE + 8.0 && rd.y > 0.0) break;
       float th = getTerrainY(p.xz);
       float surfY = max(th, WATER_Y);
       if (p.y <= surfY) {
-        // Binary search refinement for crisp silhouette & zero holes
         float lo = prevT, hi = t;
-        for (int b = 0; b < 6; b++) {
+        for (int b = 0; b < 7; b++) {
           float mid = 0.5 * (lo + hi);
           vec3 mp = uCamPos + rd * mid;
           float mh = max(getTerrainY(mp.xz), WATER_Y);
@@ -1378,8 +1481,8 @@ void main() {
         break;
       }
       prevT = t;
-      float clearance = max(p.y - surfY, 0.5);
-      t += clamp(clearance * 0.42, 0.85 + t * 0.006, 26.0);
+      float clearance = max(p.y - surfY, 0.35);
+      t += clamp(clearance * 0.30, 0.55 + t * 0.0045, 13.0);
     }
   }
 
@@ -1429,15 +1532,15 @@ void main() {
     else if (depth < 0.62) col = ditherMix(w2, w3, (depth - 0.34) / 0.28, d);
     else                   col = ditherMix(w3, w4, (depth - 0.62) / 0.38, d);
 
-    // Violet mountain & cloud shadows on water
-    vec3 shadowWater = col * vec3(0.68, 0.60, 0.88);
-    col = ditherMix(shadowWater, col, sunVis, d);
+    // Violet mountain & cloud shadows on water (clean calm stepped tone, no loud halftone)
+    vec3 shadowWater = col * vec3(0.68, 0.62, 0.86);
+    col = steppedBlend(shadowWater, col, sunVis, 2.0, d);
 
-    // Grazing-angle sky reflection (Fresnel)
-    float fresnel = pow(1.0 - abs(rd.y), 3.2);
-    vec3 reflDir = normalize(vec3(rd.x, abs(rd.y) + 0.06, rd.z));
+    // Grazing-angle sky reflection (silky multi-stepped Fresnel tint, never coarse polka-dots!)
+    float fresnel = pow(1.0 - abs(rd.y), 3.4);
+    vec3 reflDir = normalize(vec3(rd.x, abs(rd.y) + 0.07, rd.z));
     vec3 skyRefl = computeSky(reflDir, d);
-    col = ditherMix(col, skyRefl, fresnel * 0.68, d);
+    col = steppedBlend(col, skyRefl, fresnel * 0.54, 4.0, d);
 
     // Sun glitter path under the warm low sun
     vec3 hVec = normalize(uSunDir - rd);
@@ -1445,8 +1548,8 @@ void main() {
     float wave2 = sin(pos.z * 0.72 - uTime * 3.4 + pos.x * 0.22) * 0.5 + 0.5;
     float specBase = pow(max(dot(vec3(0.0, 1.0, 0.0), hVec), 0.0), 42.0);
     float glitter = specBase * (0.45 + 0.95 * wave1 * wave2) * sunVis;
-    if (glitter > 0.24 + d * 0.22) col = vec3(1.0, 0.88, 0.58);
-    if (glitter > 0.55 + d * 0.25) col = vec3(1.0, 0.97, 0.86);
+    if (glitter > 0.28 + d * 0.14) col = vec3(1.0, 0.88, 0.58);
+    if (glitter > 0.58 + d * 0.14) col = vec3(1.0, 0.97, 0.86);
 
     // Short white wave glints scattered over open water
     vec2 gCell = floor(pos.xz * 0.32 + vec2(uTime * 0.7, 0.0));
@@ -1568,11 +1671,11 @@ void main() {
     }
   }
 
-  // Distance haze: gold toward sun, lilac away from sun (Bayer dithered!)
-  float fogStart = (uTopDown == 1) ? 440.0 : 210.0;
+  // Distance haze: gold toward sun, lilac away from sun (5 clean stepped atmospheric bands!)
+  float fogStart = (uTopDown == 1) ? 460.0 : 250.0;
   float fogEnd   = (uTopDown == 1) ? 980.0 : 1140.0;
   float fog = smoothstep(fogStart, fogEnd, tHit);
-  col = ditherMix(col, hazeCol, fog, d);
+  col = steppedBlend(col, hazeCol, fog, 5.0, d);
 
   float vz = tHit * dot(rd, uCamFwd);
   outColor = vec4(col, 1.0);
@@ -1626,22 +1729,27 @@ float bayer4(vec2 p) {
 void main() {
   vec3 N = normalize(vNorm);
   float ndl = dot(N, uSunDir);
-  // Crisp flat-shaded 3 tones: warm golden sunlit, neutral mid, cool twilight violet shadow
+  // Sculptural 3-tone flat shading: combine low warm sunset key + overhead zenith sky bounce so every bevel reads 3D!
+  float shadeKey = ndl * 0.72 + N.y * 0.42;
   vec3 base = vCol * uTint;
   vec3 col;
   if (uEmissive > 0.5) {
     col = base;
   } else {
-    if (ndl > 0.34)       col = base * vec3(1.18, 1.05, 0.90);
-    else if (ndl > -0.14) col = base * vec3(0.88, 0.84, 0.92);
-    else                  col = base * vec3(0.52, 0.46, 0.68) + vec3(0.04, 0.02, 0.07);
+    if (shadeKey > 0.30)       col = base * vec3(1.22, 1.09, 0.94);
+    else if (shadeKey > -0.10) col = base * vec3(0.86, 0.84, 0.93);
+    else                       col = base * vec3(0.46, 0.42, 0.64) + vec3(0.04, 0.02, 0.07);
   }
-  // Distant haze for far buildings/rings
+  // Distant atmospheric fade for far buildings (clean stepped blend, never noisy halftone on aircraft!)
   float dist = length(vWorldPos - uCamPos);
   float d = bayer4(gl_FragCoord.xy);
-  float fog = smoothstep(260.0, 1100.0, dist);
+  float fog = smoothstep(320.0, 1120.0, dist);
   vec3 haze = vec3(0.76, 0.58, 0.56);
-  if (fog > d && uEntityId < 0.008) col = haze;
+  if (uEntityId < 0.008 && fog > 0.01) {
+    float s = fog * 4.0;
+    float idx = min(4.0, floor(s) + step(d, clamp((fract(s) - 0.34) / 0.32, 0.0, 1.0)));
+    col = mix(col, haze, idx / 4.0);
+  }
 
   outColor = vec4(col, 1.0);
   outId = vec4(uEntityId, 0.0, 0.0, 1.0);
@@ -1946,8 +2054,16 @@ class WorldRenderer {
     gl.uniform3fv(gl.getUniformLocation(this.progWorld, 'uJetFwd'), jet.fwd);
     gl.uniform3fv(gl.getUniformLocation(this.progWorld, 'uJetRight'), jet.right);
     gl.uniform1f(gl.getUniformLocation(this.progWorld, 'uJetWaterSkim'), jet.waterSkim);
+    const jpWrap = [
+      cam.pos[0] + wrapDelta(jet.pos[0], cam.pos[0]),
+      jet.pos[1],
+      cam.pos[2] + wrapDelta(jet.pos[2], cam.pos[2])
+    ];
+    const camJetDist = Math.hypot(jpWrap[0] - cam.pos[0], jpWrap[1] - cam.pos[1], jpWrap[2] - cam.pos[2]);
+    const minCloudT = cam.topDownBlend > 0.5 ? 8.0 : (cam.cockpitBlend > 0.5 ? 18.0 : camJetDist + 12.0);
     gl.uniform1f(gl.getUniformLocation(this.progWorld, 'uNear'), near);
     gl.uniform1f(gl.getUniformLocation(this.progWorld, 'uFar'), far);
+    gl.uniform1f(gl.getUniformLocation(this.progWorld, 'uMinCloudT'), minCloudT);
     gl.uniform1i(gl.getUniformLocation(this.progWorld, 'uTopDown'), cam.topDownBlend > 0.65 ? 1 : 0);
     gl.bindVertexArray(this.emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -1974,20 +2090,20 @@ class WorldRenderer {
       cam.pos[2] + wrapDelta(wz, cam.pos[2])
     ];
 
-    // 2a. Player Fighter Jet + 4 Armed Wing-Rail Missiles (hidden when inside cockpit)
+    // 2a. Player Fighter Jet + 4 Armed Wing-Rail Missiles (wrapped seamlessly relative to camera)
     if (cam.cockpitBlend < 0.72) {
-      const jScale = cam.topDownBlend > 0.5 ? 1.55 : 1.12;
-      const jetMat = makeRigidMat(jet.pos, jet.right, jet.up, jet.fwd, jScale, jScale, jScale);
+      const jScale = cam.topDownBlend > 0.5 ? 1.55 : 1.16;
+      const jetMat = makeRigidMat(jpWrap, jet.right, jet.up, jet.fwd, jScale, jScale, jScale);
       this.drawEntityMesh(this.fighterMesh, viewProj, jetMat, 0.25);
 
-      const railOffsets = [[-1.55, -0.18, 0.85], [1.55, -0.18, 0.85], [-2.18, -0.17, 1.15], [2.18, -0.17, 1.15]];
+      const railOffsets = [[-1.55, -0.22, 0.92], [1.55, -0.22, 0.92], [-2.18, -0.20, 1.18], [2.18, -0.20, 1.18]];
       for (let i = 0; i < 4; i++) {
         if (!jet.rails[i].armed) continue;
         const o = railOffsets[i];
         const mp = [
-          jet.pos[0] + (jet.right[0]*o[0] + jet.up[0]*o[1] - jet.fwd[0]*o[2]) * jScale,
-          jet.pos[1] + (jet.right[1]*o[0] + jet.up[1]*o[1] - jet.fwd[1]*o[2]) * jScale,
-          jet.pos[2] + (jet.right[2]*o[0] + jet.up[2]*o[1] - jet.fwd[2]*o[2]) * jScale
+          jpWrap[0] + (jet.right[0]*o[0] + jet.up[0]*o[1] - jet.fwd[0]*o[2]) * jScale,
+          jpWrap[1] + (jet.right[1]*o[0] + jet.up[1]*o[1] - jet.fwd[1]*o[2]) * jScale,
+          jpWrap[2] + (jet.right[2]*o[0] + jet.up[2]*o[1] - jet.fwd[2]*o[2]) * jScale
         ];
         this.drawEntityMesh(this.missileMesh, viewProj, makeRigidMat(mp, jet.right, jet.up, jet.fwd, 0.95*jScale, 0.95*jScale, 0.95*jScale), 0.25);
       }
@@ -2055,20 +2171,20 @@ class WorldRenderer {
     const fxP = [], fxC = [];
     const addTri = (a, b, c, col) => { fxP.push(...a, ...b, ...c); fxC.push(...col, ...col, ...col); };
 
-    // Twin Afterburner Plumes (tight punchy white core + golden-orange outer flame)
+    // Twin Afterburner Plumes (crisp solid white core + golden-orange outer flame, wrapped seamlessly!)
     if (cam.cockpitBlend < 0.72) {
-      const jScale = cam.topDownBlend > 0.5 ? 1.55 : 1.12;
+      const jScale = cam.topDownBlend > 0.5 ? 1.55 : 1.16;
       const ab = jet.abBlend;
       const flick = 0.90 + 0.18 * Math.sin(time * 58.0);
-      const lenOut = (1.2 + ab * 3.1) * flick * jScale;
-      const lenIn  = (0.65 + ab * 1.95) * (1.10 - 0.10 * flick) * jScale;
+      const lenOut = (1.2 + ab * 3.0) * flick * jScale;
+      const lenIn  = (0.65 + ab * 1.90) * (1.10 - 0.10 * flick) * jScale;
       const wOut = (0.20 + ab * 0.13) * jScale;
       const wIn  = (0.11 + ab * 0.08) * jScale;
-      for (const sx of [-0.44, 0.44]) {
+      for (const sx of [-0.46, 0.46]) {
         const base = [
-          jet.pos[0] + (jet.right[0]*sx - jet.fwd[0]*3.32) * jScale,
-          jet.pos[1] + (jet.right[1]*sx - jet.fwd[1]*3.32) * jScale,
-          jet.pos[2] + (jet.right[2]*sx - jet.fwd[2]*3.32) * jScale
+          jpWrap[0] + (jet.right[0]*sx + jet.up[0]*0.04 - jet.fwd[0]*3.42) * jScale,
+          jpWrap[1] + (jet.right[1]*sx + jet.up[1]*0.04 - jet.fwd[1]*3.42) * jScale,
+          jpWrap[2] + (jet.right[2]*sx + jet.up[2]*0.04 - jet.fwd[2]*3.42) * jScale
         ];
         const tipOut = [base[0]-jet.fwd[0]*lenOut, base[1]-jet.fwd[1]*lenOut, base[2]-jet.fwd[2]*lenOut];
         const tipIn  = [base[0]-jet.fwd[0]*lenIn,  base[1]-jet.fwd[1]*lenIn,  base[2]-jet.fwd[2]*lenIn];
@@ -2152,7 +2268,7 @@ class WorldRenderer {
       gl.useProgram(this.progFx);
       gl.depthMask(false);
       gl.uniformMatrix4fv(gl.getUniformLocation(this.progFx, 'uViewProj'), false, viewProj);
-      gl.uniform1f(gl.getUniformLocation(this.progFx, 'uAlpha'), 0.88);
+      gl.uniform1f(gl.getUniformLocation(this.progFx, 'uAlpha'), 1.0);
       gl.bindVertexArray(this.fxVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.fxPosBuf);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(fxP), gl.DYNAMIC_DRAW);
@@ -2816,9 +2932,9 @@ class PatrolGame {
     this.ewmaFrameMs = 16.6;
     this.resCooldown = 0;
 
-    // Aircraft state — starts on scenic golden approach toward Airfield 36 & Ring #1!
+    // Aircraft state — starts on scenic golden approach toward Airfield 36 & Ring #1 above clouds!
     this.jet = {
-      pos: [1038.0, 62.0, 1270.0],
+      pos: [1038.0, 72.0, 1270.0],
       vel: [0, 0, -56],
       yaw: 0.06,
       pitch: -0.04,
@@ -3230,10 +3346,10 @@ class PatrolGame {
     // Steering inputs
     let steerTurn = 0, steerPitch = 0;
     if (j.autopilot) {
-      // Lazy scenic S-turns over autumn lake country & Airfield 36 until player moves mouse
+      // Lazy scenic S-turns above the puffy cumulus deck over autumn lake country & Airfield 36
       const targetRoll = Math.sin(this.time * 0.42) * 0.38;
       steerTurn = (targetRoll - j.roll) * 1.4;
-      const cruiseAlt = 66.0 + Math.sin(this.time * 0.28) * 7.0;
+      const cruiseAlt = 74.0 + Math.sin(this.time * 0.28) * 6.0;
       steerPitch = clamp((cruiseAlt - j.pos[1]) * 0.04, -0.35, 0.35);
     } else if (this.camMode === 2 && this.camBlend > 0.5) {
       // TOP-DOWN (NORTH UP): Jet flies smoothly toward the cursor!
@@ -3246,7 +3362,7 @@ class PatrolGame {
         while (err < -Math.PI) err += Math.PI * 2;
         steerTurn = clamp(err * 1.8, -1, 1);
       }
-      const targetAlt = 68.0;
+      const targetAlt = 78.0;
       steerPitch = clamp((targetAlt - j.pos[1]) * 0.035, -0.45, 0.45);
     } else {
       // CHASE & COCKPIT: Cursor offset from center sets turn and climb/dive (+ keyboard override)
@@ -3267,22 +3383,30 @@ class PatrolGame {
     j.roll = lerp(j.roll, targetBank, clamp(dt * 4.8, 0, 1));
     const targetPitch = clamp(steerPitch * 0.74, -0.74, 0.82);
 
-    // Automatic Ground Collision Avoidance (AGCAS): cannot crash, pulls up smoothly before terrain!
+    // Automatic Ground & Obstacle Collision Avoidance (AGCAS): checks 5-point wingspan footprint + buildings!
     let minClear = 999;
-    for (const lookT of [0.0, 0.45, 0.95, 1.55]) {
+    const sampleMaxSurf = (cx, cz) => {
+      let m = sampleObstacleHeight(this.heightField, cx, cz, this.targets);
+      m = Math.max(m, sampleObstacleHeight(this.heightField, cx + j.right[0]*4.5, cz + j.right[2]*4.5, this.targets));
+      m = Math.max(m, sampleObstacleHeight(this.heightField, cx - j.right[0]*4.5, cz - j.right[2]*4.5, this.targets));
+      m = Math.max(m, sampleObstacleHeight(this.heightField, cx + j.fwd[0]*5.5,   cz + j.fwd[2]*5.5,   this.targets));
+      m = Math.max(m, sampleObstacleHeight(this.heightField, cx - j.fwd[0]*4.2,   cz - j.fwd[2]*4.2,   this.targets));
+      return m;
+    };
+    for (const lookT of [0.0, 0.28, 0.60, 1.0, 1.48, 2.0]) {
       const px = j.pos[0] + j.vel[0] * lookT;
       const py = j.pos[1] + j.vel[1] * lookT;
       const pz = j.pos[2] + j.vel[2] * lookT;
-      const groundY = Math.max(sampleTerrainHeight(this.heightField, px, pz), WATER_Y);
-      const safeMargin = (groundY <= WATER_Y + 0.3) ? 6.2 : 12.5;
+      const groundY = sampleMaxSurf(px, pz);
+      const safeMargin = (groundY <= WATER_Y + 0.3) ? 6.8 : 15.0;
       minClear = Math.min(minClear, py - (groundY + safeMargin));
     }
-    j.pullUpActive = minClear < 3.0;
+    j.pullUpActive = minClear < 3.5;
     let finalPitchTarget = targetPitch;
     if (j.pullUpActive) {
-      const pull = clamp((3.0 - minClear) * 0.14, 0.22, 0.75);
+      const pull = clamp((3.5 - minClear) * 0.16, 0.26, 0.80);
       finalPitchTarget = Math.max(finalPitchTarget, pull);
-      j.roll = lerp(j.roll, 0, clamp(dt * 4.0, 0, 1)); // auto-level wings on pull-up
+      j.roll = lerp(j.roll, 0, clamp(dt * 4.5, 0, 1)); // auto-level wings on pull-up
     }
 
     // Soft ceiling near upper stratosphere
@@ -3344,15 +3468,15 @@ class PatrolGame {
     j.pos[1] = j.pos[1] + j.vel[1] * dt;
     j.pos[2] = wrapCoord(j.pos[2] + j.vel[2] * dt);
 
-    // Hard safety floor (impossible to clip terrain or water!)
+    // Hard 5-point safety floor (impossible for belly, nose, or banking wingtips to clip terrain, water, or buildings!)
     const thNow = sampleTerrainHeight(this.heightField, j.pos[0], j.pos[2]);
-    const surfNow = Math.max(thNow, WATER_Y);
-    const hardFloor = surfNow + (thNow <= WATER_Y + 0.3 ? 3.8 : 6.2);
+    const surfNow = sampleMaxSurf(j.pos[0], j.pos[2]);
+    const hardFloor = surfNow + (surfNow <= WATER_Y + 0.3 ? 4.8 : 8.5);
     if (j.pos[1] < hardFloor) {
       j.pos[1] = hardFloor;
-      if (j.pitch < 0.08) j.pitch = 0.12;
+      if (j.pitch < 0.12) j.pitch = 0.16;
     }
-    j.agl = Math.max(0, j.pos[1] - surfNow);
+    j.agl = Math.max(0, j.pos[1] - Math.max(thNow, WATER_Y));
 
     // Real G-load calculation
     const pitchRate = (j.pitch - prevPitch) / Math.max(dt, 0.001);
@@ -3386,13 +3510,13 @@ class PatrolGame {
     if (pipsChanged) this.updateMissilePips();
 
     // Wingtip vapour trails
-    const jScale = this.cam.topDownBlend > 0.5 ? 1.55 : 1.12;
+    const jScale = this.cam.topDownBlend > 0.5 ? 1.55 : 1.16;
     const gIntensity = clamp((j.gLoad - 1.0) * 0.35 + j.abBlend * 0.45 + (j.barrelRoll > 0 ? 0.8 : 0.22), 0.18, 1.0);
     for (let s = 0; s < 2; s++) {
-      const sign = (s === 0 ? -2.80 : 2.80) * jScale;
-      const wx = wrapCoord(j.pos[0] + j.right[0]*sign - j.fwd[0]*1.7*jScale);
-      const wy = j.pos[1] + j.right[1]*sign - j.fwd[1]*1.7*jScale;
-      const wz = wrapCoord(j.pos[2] + j.right[2]*sign - j.fwd[2]*1.7*jScale);
+      const sign = (s === 0 ? -2.96 : 2.96) * jScale;
+      const wx = wrapCoord(j.pos[0] + j.right[0]*sign - j.fwd[0]*1.8*jScale);
+      const wy = j.pos[1] + j.right[1]*sign - j.fwd[1]*1.8*jScale;
+      const wz = wrapCoord(j.pos[2] + j.right[2]*sign - j.fwd[2]*1.8*jScale);
       const arr = this.trails[s].pts;
       arr.push({ x: wx, y: wy, z: wz, age: 0, maxAge: 1.55, g: gIntensity });
       for (let i = arr.length - 1; i >= 0; i--) {
@@ -3410,22 +3534,30 @@ class PatrolGame {
 
     const computePose = (mode) => {
       if (mode === 0) {
-        // CHASE VIEW: cinematic trailing behind & slightly above, soft bank follow
-        const dist = 16.5 + j.abBlend * 2.8;
-        const elev = 4.6;
+        // CHASE VIEW: heroic 3D trailing angle showing sculpted dorsal spine, gold canopy & splinter delta wings!
+        const dist = 14.4 + j.abBlend * 2.4;
+        const elev = 5.4;
         const pos = [
           j.pos[0] - j.fwd[0]*dist,
           j.pos[1] - j.fwd[1]*dist + elev,
           j.pos[2] - j.fwd[2]*dist
         ];
-        const minCamY = Math.max(sampleTerrainHeight(this.heightField, pos[0], pos[2]), WATER_Y) + 3.5;
+        // Prevent chase camera from ever clipping terrain, ridges, or airfield structures during steep maneuvers!
+        let maxCamGround = sampleObstacleHeight(this.heightField, pos[0], pos[2], this.targets);
+        for (const [ox, oz] of [[5,0],[-5,0],[0,5],[0,-5]]) {
+          maxCamGround = Math.max(maxCamGround, sampleObstacleHeight(this.heightField, pos[0] + ox, pos[2] + oz, this.targets));
+        }
+        const midX = pos[0] + wrapDelta(j.pos[0], pos[0]) * 0.5;
+        const midZ = pos[2] + wrapDelta(j.pos[2], pos[2]) * 0.5;
+        maxCamGround = Math.max(maxCamGround, sampleObstacleHeight(this.heightField, midX, midZ, this.targets));
+        const minCamY = maxCamGround + 7.5;
         if (pos[1] < minCamY) pos[1] = minCamY;
-        const look = [j.pos[0] + j.fwd[0]*28, j.pos[1] + j.fwd[1]*28 + 1.2, j.pos[2] + j.fwd[2]*28];
+        const look = [j.pos[0] + j.fwd[0]*26, j.pos[1] + j.fwd[1]*26 + 0.6, j.pos[2] + j.fwd[2]*26];
         const fwd = normalize3([look[0]-pos[0], look[1]-pos[1], look[2]-pos[2]]);
         const rawUp = normalize3([j.up[0]*0.26, 0.74 + j.up[1]*0.26, j.up[2]*0.26]);
         const right = normalize3(cross3(fwd, rawUp));
         const up = normalize3(cross3(right, fwd));
-        return { pos, fwd, right, up, fov: 1.04 + j.abBlend * 0.10, ck: 0, td: 0 };
+        return { pos, fwd, right, up, fov: 1.02 + j.abBlend * 0.09, ck: 0, td: 0 };
       } else if (mode === 1) {
         // COCKPIT VIEW: pilot eye inside bubble canopy, world horizon conformal to HUD!
         const pos = [
